@@ -43,28 +43,32 @@ phones will miss those messages.
 
 ### Carousel bring-up
 
-The main branch specifies a 28BYJ-48 with ULN2003 inputs IN1–IN4 on
-D8–D11. The scheduled motor routine uses this four-input interface at
-8 RPM. Set `DISPENSE_STEPS` to the signed, measured number of motor steps
-that advances the installed carousel by one loaded compartment. The current
-zero setting runs a clock-and-Bluetooth demo and prints `EVENT DUE HH:MM`
-without rotating. The quarter-turn constant in the original test sketch
-was not a measurement of this carousel.
+Pololu #1208 (200 steps/rev) drives the disk directly through its hub. The
+A4988 (#1182) receives STEP on Uno D8. Share logic ground. DIR must be fixed
+on the PCB, RST/SLP high and EN low for motion. Confirm logic supply and
+motor supply separately. Set the driver current limit for the 0.5 A/phase
+motor before running it. See [Pololu's carrier instructions](https://www.pololu.com/product/1182).
+The default MICROSTEPS = 1 assumes full-step mode (MS1/MS2/MS3 low or open
+on this carrier). Change the constant if the PCB straps another resolution.
 
-With the compatible driver, verify direction and travel using option 5 on
-an empty, manually aligned carousel. Check alignment across a full turn.
-The schedule uses the same movement and releases the coils after each
-advance. It sends `CYCLE DONE HH:MM` after the step sequence returns;
-there is no release sensor in this sketch. Each scheduled event advances
-to the next position. An unused gap or a nonuniform disk needs a dedicated
-indexing rule before operation across that position.
+The CAD disk has 28 pockets at 29 equally spaced angular positions. Start
+with an empty disk and the middle of the blank over the outlet. After
+power-up verify alignment and send A from the USB menu to register it.
+Option 5 moves one pocket in the fixed direction. Repeat and verify each
+pocket. After pocket 28, advances report REFILL REQUIRED. P from USB
+moves the final pitch back to the blank. Confirm A again only after alignment
+and refilling. Any reset or loss of position requires physical realignment.
+During a bench test clear old schedules first (CLEAR; in LightBlue).
+Scheduled events advance the same way and send CYCLE DONE after the pulse
+train finishes. There is no pill sensor or position feedback. A due event
+with unconfirmed alignment or an exhausted disk is reported and skipped.
 
 ## HM-10 Bluetooth test
 
 The sketch targets an Arduino Uno R3 and the DSD TECH HM-10 four-pin
 base board. It uses SoftwareSerial (included with the Arduino AVR core).
 The other sketch libraries are still required: Keypad, LiquidCrystal_I2C,
-Adafruit PCF8574 and its dependencies, Servo, Stepper, and Wire.
+Adafruit PCF8574 and its dependencies, Servo and Wire.
 
 ### Wiring (with power disconnected)
 
