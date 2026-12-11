@@ -11,15 +11,14 @@
      Keypad columns ..... D2, D3, D4, D5
      Servo (lid) ........ D6   (power from separate 5 V supply)
      Speaker/buzzer ..... D7
-     Stepper (ULN2003) .. IN1 D8, IN2 D9, IN3 D10, IN4 D11
-                          (power from separate 5 V supply)
+     A4988 STEP ......... D8; fixed DIR and microstep mode on PCB
      HM-10 TXD .......... D12 (Arduino RX)
      HM-10 RXD .......... D13 (Arduino TX, through 5 V -> 3.3 V divider)
      D0/D1 stay free for USB. HM-10 and Arduino grounds must be common.
    All grounds (Arduino, servo supply, stepper supply) must be common.
 
    LIBRARIES (Library Manager): Keypad (Stanly & Brevig), LiquidCrystal (Brabander),
-     Adafruit PCF8574; Servo, Stepper, Wire, SoftwareSerial come with the IDE.
+     Adafruit PCF8574; Servo, Wire, SoftwareSerial come with the IDE.
 
    TESTING MENU:  1 LCD   2 Keypad   3 Speaker   4 Servo   5 Stepper
                  6 Bluetooth (USB serial bridge; ~ or keypad # exits)
@@ -29,7 +28,6 @@
 #include <EEPROM.h>
 #include <stddef.h>
 #include <Servo.h>
-#include <Stepper.h>
 #include <Keypad.h>
 #include <LiquidCrystal_I2C.h>
 #include <Adafruit_PCF8574.h>
@@ -37,10 +35,12 @@
 
 // ------------------------------ configuration ------------------------
 #define LCD_ADDR          0x27     // try 0x3F if the screen stays blank
-#define STEPS_PER_REV     2048     // 28BYJ-48 in full-step mode
-#define STEPS_PER_SLOT    (STEPS_PER_REV / 4)
-// Set to the measured signed steps per compartment for the installed ULN2003 drive.
-#define DISPENSE_STEPS    0
+const byte MICROSTEPS = 1; // Match MS1/MS2/MS3 on the installed A4988.
+static_assert(MICROSTEPS == 1 || MICROSTEPS == 2 || MICROSTEPS == 4 ||
+              MICROSTEPS == 8 || MICROSTEPS == 16, "Unsupported A4988 resolution");
+const byte POSITIONS = 29; // 28 pockets plus the blank at position zero
+int8_t diskPosition = -1;  // Needs physical alignment after reset.
+
 #define LID_CLOSED_ANGLE  0
 #define LID_OPEN_ANGLE    90
 #define BLUETOOTH_BAUD    9600    // must match the HM-10's stored UART baud rate
@@ -48,14 +48,13 @@
 // ------------------------------ pins ---------------------------------
 const uint8_t PIN_SERVO   = 6;
 const uint8_t PIN_SPEAKER = 7;
-const uint8_t STEP_PINS[4] = {8, 9, 10, 11};
+const byte PIN_STEP = 8;
 const uint8_t PIN_BT_RX = 12;     // connected to HM-10 TXD
 const uint8_t PIN_BT_TX = 13;     // connected to HM-10 RXD through divider
 
 // ------------------------------ hardware objects ---------------------
 LiquidCrystal_I2C lcd(LCD_ADDR, 16, 2);
 Servo lid;
-Stepper carousel(STEPS_PER_REV, 8, 10, 9, 11);   // IN1, IN3, IN2, IN4
 SoftwareSerial bluetooth(PIN_BT_RX, PIN_BT_TX);
 
 const byte ROWS = 4, COLS = 4;
@@ -89,7 +88,7 @@ void lcdText(uint8_t row, const char* s) {
 }
 
 void printMenu() {
-  Serial.println(F("\n1 LCD | 2 Keypad | 3 Speaker | 4 Servo | 5 Stepper | 6 Bluetooth"));
+  Serial.println(F("\n1 LCD | 2 Keypad | 3 Speaker | 4 Servo | 5 Stepper | 6 Bluetooth | A confirm blank | P park after 28"));
 }
 
 // Poll once so other work can continue while the menu is idle.
@@ -124,13 +123,27 @@ int keyIndex(char k) {
   return -1;
 }
 
-void releaseStepper() {
-  for (byte pin : STEP_PINS) digitalWrite(pin, LOW);
+// Rounded absolute targets distribute fractional steps around the disk.
+int targetPulse(byte position) {
+  return (200L * MICROSTEPS * position + POSITIONS / 2) / POSITIONS;
 }
 
-void advanceOneCompartment() {
-  carousel.step(DISPENSE_STEPS);
-  releaseStepper();
+void moveOnePitch() {
+  int pulses = targetPulse(diskPosition + 1) - targetPulse(diskPosition);
+  for (int i = 0; i < pulses; ++i) {
+    digitalWrite(PIN_STEP, HIGH);
+    delayMicroseconds(5);
+    digitalWrite(PIN_STEP, LOW);
+    delayMicroseconds(10000 / MICROSTEPS);
+  }
+  ++diskPosition;
+}
+
+bool advanceOneCompartment() {
+  if (diskPosition < 0) { reply(F("ALIGN BLANK")); return false; }
+  if (diskPosition >= POSITIONS - 1) { reply(F("REFILL REQUIRED")); return false; }
+  moveOnePitch();
+  return true;
 }
 
 // Each EEPROM slot is committed last, so a reset during an update preserves
@@ -364,8 +377,7 @@ void serviceSchedule() {
     next.lastClaim = stamp;
     if (!saveSchedule(next)) { reply(F("SAVE FAILED")); return; }
     timedReply("EVENT DUE", minute);
-    if (DISPENSE_STEPS != 0) {
-      advanceOneCompartment();
+    if (advanceOneCompartment()) {
       timedReply("CYCLE DONE", minute);
     }
     return;
@@ -434,12 +446,10 @@ void testServo() {
 
 // 5) Exercise the same one-compartment movement used by the scheduler.
 void testStepper() {
-  if (DISPENSE_STEPS == 0) {
-    Serial.println(F("Set DISPENSE_STEPS to enable the one-slot motor test."));
-    return;
+  if (advanceOneCompartment()) {
+    Serial.print(F("Check alignment at pocket "));
+    Serial.println(diskPosition);
   }
-  advanceOneCompartment();
-  Serial.println(F("One-slot motor command finished. Check physical alignment."));
 }
 
 // 6) Manual AT commands when disconnected; short text messages when connected.
@@ -484,10 +494,10 @@ void setup() {
   bluetooth.begin(BLUETOOTH_BAUD);
   Wire.begin();
   loadSchedule();
-  carousel.setSpeed(8);
+  digitalWrite(PIN_STEP, LOW);
+  pinMode(PIN_STEP, OUTPUT);
 
   pinMode(PIN_SPEAKER, OUTPUT);
-  for (uint8_t i = 0; i < 4; i++) pinMode(STEP_PINS[i], OUTPUT);
 
   while (!Serial) {delay(10);}
   Serial.println("PCF Initialization");
@@ -513,6 +523,17 @@ void loop() {
   serviceCommands();
   char k = readMenuKey();
   switch (k) {
+    case 'A':
+      diskPosition = 0;
+      Serial.println(F("Blank registered. Next advance goes to pocket 1."));
+      break;
+    case 'P':
+      if (diskPosition == POSITIONS - 1) {
+        moveOnePitch();
+        diskPosition = -1;
+        Serial.println(F("At blank. Refill, verify alignment, then confirm A."));
+      }
+      break;
     case '1': testLCD();     break;
     case '2': testKeypad();  break;
     case '3': testSpeaker(); break;
