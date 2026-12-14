@@ -67,10 +67,11 @@ Stepper carousel(STEPS_PER_REV, 8, 10, 9, 11);   // IN1, IN3, IN2, IN4
 
 // I2CKeyPad (Tillaart) talks to the PCF8574 itself: it only needs the I2C
 // address. Rows/cols are fixed by the PCF8574 pins (P0-P3 / P4-P7).
-// getKey() returns an index 0..15 (16 = no key, 17 = fail), so the key map
+// getKey() returns an index 0..11 (12 = no key, 13 = fail), so the key map
 // is a flat array indexed by that number.
 I2CKeyPad keypad(KEYPAD_EXP_ADDR);
-const char keyMap[17] = "123A456B789C*0#D";
+uint8_t lastIdx = I2C_KEYPAD_NOKEY;
+const char keyMap[17] = "123 456 789 *0# ";
 
 //Projected IR
 int  irEmpty = 0;
@@ -105,6 +106,8 @@ char readKeypad() {
   }
   if (idx == lastIdx) return 0;                    // still held
   lastIdx = idx;
+  if (keyMap[idx] == ' ')
+    return 0;
   return keyMap[idx];
 }
 
@@ -429,12 +432,21 @@ void setup() {
 
   while (!Serial) {delay(10);}
 
-  // Keypad expander (PCF8574 @ 0x20). begin() must come after Wire.begin().
-  if (!keypad.begin()) {
-    Serial.println(F("Error: can't find keypad PCF8574 at 0x20"));
-    while (1);
+  Serial.println("Scanning I2C bus...");
+  int devices = 0;
+  for (byte address = 1; address < 127; address ++) {
+    Wire.beginTransmission(address);
+    if (Wire.endTransmission() == 0) {
+      Serial.print("Device found at 0x");
+      if (address < 16)
+        Serial.print("0");
+      Serial.println(address, HEX);
+      devices++;
+    }
   }
-  Serial.println(F("Keypad expander found"));
+
+  Serial.print("Total devices: ");
+  Serial.println(devices);
 
   lcd.init();
   lcd.backlight();
@@ -445,30 +457,59 @@ void setup() {
 }
 
 void loop() {
-  uint8_t shownPage = 255;
-  char k = 0;
-  while (!k) {
-    uint8_t page = (millis()/3000UL) % 2;
-    if (page != shownPage) {
-      shownPage = page;
-      if (page == 0)
-        show(F("1LCD 2Key 3Spk"), F("4Srv 5Stp 6RTC"));
-      else
-        show(F("7LED 8LIV 9IR"), F("0Bluetooth"));
+  // uint8_t shownPage = 255;
+  // char k = 0;
+  // while (!k) {
+  //   uint8_t page = (millis()/3000UL) % 2;
+  //   if (page != shownPage) {
+  //     shownPage = page;
+  //     if (page == 0)
+  //       show(F("1LCD 2Key 3Spk"), F("4Srv 5Stp 6RTC"));
+  //     else
+  //       show(F("7LED 8LIV 9IR"), F("0Bluetooth"));
+  //   }
+  //   k = pollKey();
+  // }
+  // switch (k) {
+  //   case '1': testLCD();     break;
+  //   case '2': testKeypad();  break;
+  //   case '3': testSpeaker(); break;
+  //   case '4': testServo();   break;
+  //   case '5': testStepper(); break;
+  //   case '6': testRTC(); break;
+  //   case '7': testLEDs(); break;
+  //   case '8': waitHashLive(F("IR live  #/* exit")); break;
+  //   case '9': testIR(); break;
+  //   case '0': testBluetooth(); break;
+  //   default:  break;
+  // }
+
+  uint8_t idx = keypad.getKey();
+
+  if (idx == I2C_KEYPAD_THRESHOLD)
+    return;
+
+  if (idx != lastIdx) {
+
+    if (idx < 16) {
+      Serial.print("Raw Index: ");
+      Serial.print(idx);
+
+      Serial.print(" | Key: ");
+      Serial.println(keyMap[idx]);
     }
-    k = pollKey();
+
+    else if (idx == I2C_KEYPAD_NOKEY) {
+      Serial.println("Key released");
+    }
+
+    else {
+      Serial.print("Invalid reading: ");
+      Serial.println(idx);
+    }
+
+    lastIdx = idx;
   }
-  switch (k) {
-    case '1': testLCD();     break;
-    case '2': testKeypad();  break;
-    case '3': testSpeaker(); break;
-    case '4': testServo();   break;
-    case '5': testStepper(); break;
-    case '6': testRTC(); break;
-    case '7': testLEDs(); break;
-    case '8': waitHashLive(F("IR live  #/* exit")); break;
-    case '9': testIR(); break;
-    case '0': testBluetooth(); break;
-    default:  break;
-  }
+
+  delay(50);
 }
