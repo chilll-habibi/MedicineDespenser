@@ -1,134 +1,113 @@
-# Medicine Dispenser
+# Medicine dispenser | Arduino Uno R3
 
-Senior Design Project
+This bench prototype uses a DS3231 clock, an HM-10 and a 28-pocket carousel.
+The LCD shows only the local time in 24-hour format, including seconds.
+At a scheduled time the buzzer beeps every two seconds. The carousel stays
+still until someone enters the four correct digits on the physical keypad.
+The phone can set a PIN and schedule independently in either order.
 
-An automated medicine dispenser controlled by an
-Arduino microcontroller.
+**Use an empty disk for tests.** Anyone with write access to the HM-10 can
+replace the PIN or schedule, including during an alert. The PIN is stored
+in readable EEPROM. Use a test PIN you do not use elsewhere. There is no
+sensor to verify motion, delivery or pickup. Do not use this prototype
+to manage real medication.
 
-## Daily scheduling from LightBlue
+## Upload and check the hardware
 
-Use an Arduino Uno R3, the tested HM-10 wiring below, and a DS3231 clock on
-SDA/A4 and SCL/A5 with common ground and the supply specified for your breakout.
-Fit its compatible backup battery if time must survive removal of USB power.
-The schedule itself is stored in the Uno EEPROM.
+1. Open only `AutoDrugDispencer/AutoDrugDispencer.ino` in Arduino IDE.
+   Let the IDE create that folder if you downloaded just the .ino file.
+   Select Arduino Uno. The build was checked with Arduino AVR Boards 1.8.8,
+   I2CKeyPad 0.5.2 by Rob Tillaart and LiquidCrystal I2C 1.1.2 by Frank de Brabander.
+   Wire, EEPROM and SoftwareSerial come with the AVR core.
+2. Start with motor power off. Open Serial Monitor at **4800 baud, No line ending**.
+   Look for `LCD OK 0x27` and `KEYPAD OK 0x20`. These check I²C addresses.
+   Confirm that the screen actually shows advancing seconds. Dashes indicate
+   that the clock needs attention. Verify with `NOW;` in LightBlue.
+3. For a fresh bench test, send `CLEAR;` in LightBlue only if it is OK to erase
+   the old daily times. USB `2` with an empty schedule prints test keys for
+   15 seconds. Press 1 through 9, then 0, and verify each digit appears once.
+   Avoid entering a private PIN during this diagnostic. USB `3` plays a short beep.
+4. Check the motor setup below. With power off, align the middle of the blank
+   with the outlet. Restore power, confirm alignment and send uppercase `A`
+   in Serial Monitor. This registers the blank without moving the motor.
+   Do this after **every reset**, including a reset caused by opening the monitor.
+   Keep the monitor open. `STATUS;` should report `DISK READY`.
+5. In LightBlue send `NOW;`. If it returns `NOW 14:20`, send `DAILY 14:22;`
+   and `PIN 0427;` as separate writes. Substitute a time two minutes ahead
+   of the actual clock. Confirm both replies. Try the PIN before the event
+   and verify no motion.
+6. Wait for `EVENT DUE 14:22` and repeating beeps. Enter `1111` on the keypad.
+   Expect `WRONG PIN`, continued beeps and no motion. Then enter `0427`.
+   The buzzer stops and the driver receives one pocket's pulses. Check the
+   physical alignment. Look for `CYCLE DONE 14:22` and verify another entry
+   does nothing. Send `CLEAR;` to remove the test schedule.
 
-From the ordinary component menu, connect to the HM-10 in LightBlue. Open
-FFE0 → FFE1, subscribe to notifications, select UTF-8 text, and write one
-command at a time. End each command with a semicolon. Option 6 is the manual
-USB bridge; send `~` from USB to leave it before sending schedule commands.
+This version always listens for commands. It replaces the old component menu,
+including the raw Bluetooth bridge and manual movement shortcuts. Do not
+send 6. The keypad never selects a motor test. USB digits cannot unlock a pocket.
 
-| Example write | Effect |
+## LightBlue on iPhone
+
+Connect to the HM-10, open FFE0 → FFE1 and subscribe to notifications.
+Choose UTF-8 text. Write one uppercase command at a time with its final
+semicolon and wait for the reply. The clock and keypad still work offline.
+Notifications appear on a live subscribed connection. There is no remote
+push service or message history for disconnected phones.
+
+| Write | Result |
 | --- | --- |
-| `CLOCK 2612102223;` | Set the clock to Dec 10, 2026 at 22:23 local time. Substitute today's actual YYMMDDHHMM. Seconds start at zero. |
-| `NOW;` | Read back the clock, e.g. `NOW 22:23`. |
-| `DAILY 22:25;` | Replace the schedule with one event every day. Wait for `SAVED 22:25`. |
-| `DAILY 08:00,22:25;` | Replace it with two events per day. The Uno echoes each saved time. |
-| `CLEAR;` | Remove the schedule and acknowledge with `CLEARED`. |
+| `PIN 0427;` | `PIN SAVED` sets or replaces the PIN without changing times. Exactly four digits, including leading zeros. |
+| `DAILY 08:00,22:25;` | Replaces all daily times. Expect one `SAVED HH:MM` per time. The PIN stays in place. |
+| `NOW;` | Reads the current time from the DS3231. |
+| `STATUS;` | Shows idle or due, whether a PIN exists and disk readiness. |
+| `CLOCK 2612141420;` | Example for Dec 14, 2026 at 14:20. Substitute current local YYMMDDHHMM. Seconds start at zero. Blocked during an alert. |
+| `CLEAR;` | Removes the schedule and cancels a pending event. Keeps the PIN and last claimed minute. |
 
-Times use 24-hour HH:MM with two digits per field. Up to eight unique times
-fit. For long schedules send pieces of at most 20 ASCII characters, less
-than five seconds apart, with the semicolon only in the final piece. Invalid
-input leaves the previous schedule in place. If a partial write expires,
-send a semicolon to clear it before retrying. A missing or stopped clock
-prevents a new schedule from being accepted. Use CLOCK after battery loss.
-The DS3231 keeps local time; adjust it manually for daylight saving changes.
+Up to eight unique 24-hour times fit in a DAILY command. For a long command,
+send pieces of at most 20 ASCII characters less than five seconds apart.
+Only the last piece gets the semicolon. Send a semicolon to discard a timed-out
+partial command before retrying. Schedule and PIN survive reset. The DS3231
+needs a valid clock for DAILY and a suitable backup battery to keep time
+without power. Adjust local time manually for daylight saving changes.
 
-The active schedule runs without a connected phone. The Uno claims each
-event in EEPROM before starting motion, so a reset during that minute
-cannot cause a second activation. A power interruption mid-cycle requires
-physical inspection and realignment. Elapsed minutes are skipped, and moving
-the clock backwards suppresses events until the most recent claim is passed.
-LightBlue shows live messages on an active subscribed connection; disconnected
-phones will miss those messages.
+## Alert behavior
 
-### Carousel bring-up
+- The first four digits submit automatically. Release each key between presses.
+  A non-digit such as * or # clears a partial entry. After 15 seconds without
+  a digit the partial entry expires. A wrong attempt clears all four digits.
+- An aligned disk with no PIN still alerts, but stays locked. Send a valid PIN
+  from LightBlue, then type it on the keypad. Setting a PIN clears partial
+  input. Changing DAILY updates future events and leaves a pending alert active.
+- An unaligned or exhausted disk reports `ALIGN BLANK` or `REFILL REQUIRED`
+  and skips the event. Before retrying, inspect the disk, align the blank,
+  send USB A and choose a new future minute.
+- The prototype allows up to 15 minutes for the PIN. Timeout, an overlapping
+  event, RTC failure or CLEAR during an alert stops the alarm and locks motion
+  with `MISSED CHECK DISK`. Inspect the disk and re-establish the blank before
+  sending A. No missed events are queued.
+- A claim is saved before the alarm starts. A reset cancels any alert and
+  requires inspection and alignment. Events at or before the last claimed
+  minute are suppressed, even after CLEAR or a clock rollback. The time in
+  CYCLE DONE identifies the scheduled event. It confirms only that pulses ended.
 
-Pololu #1208 (200 steps/rev) drives the disk directly through its hub. The
-A4988 (#1182) receives STEP on Uno D8. Share logic ground. DIR must be fixed
-on the PCB, RST/SLP high and EN low for motion. Confirm logic supply and
-motor supply separately. Set the driver current limit for the 0.5 A/phase
-motor before running it. See [Pololu's carrier instructions](https://www.pololu.com/product/1182).
-The default MICROSTEPS = 1 assumes full-step mode (MS1/MS2/MS3 low or open
-on this carrier). Change the constant if the PCB straps another resolution.
+## Wiring used for this build
 
-The CAD disk has 28 pockets at 29 equally spaced angular positions. Start
-with an empty disk and the middle of the blank over the outlet. After
-power-up verify alignment and send A from the USB menu to register it.
-Option 5 moves one pocket in the fixed direction. Repeat and verify each
-pocket. After pocket 28, advances report REFILL REQUIRED. P from USB
-moves the final pitch back to the blank. Confirm A again only after alignment
-and refilling. Any reset or loss of position requires physical realignment.
-During a bench test clear old schedules first (CLEAR; in LightBlue).
-Scheduled events advance the same way and send CYCLE DONE after the pulse
-train finishes. There is no pill sensor or position feedback. A due event
-with unconfirmed alignment or an exhausted disk is reported and skipped.
-
-## HM-10 Bluetooth test
-
-The sketch targets an Arduino Uno R3 and the DSD TECH HM-10 four-pin
-base board. It uses SoftwareSerial (included with the Arduino AVR core).
-The other sketch libraries are still required: Keypad, LiquidCrystal_I2C,
-Adafruit PCF8574 and its dependencies, Servo and Wire.
-
-### Wiring (with power disconnected)
-
-| HM-10 pin | Arduino connection |
+| Part | Uno connection |
 | --- | --- |
-| VCC | 5 V only if the base board is labeled 3.6-6 V |
-| GND | GND, shared with the Arduino and other supplies |
-| TXD | D12 (Arduino receives) |
-| RXD | D13 through the voltage divider below |
+| DS3231 0x68, LCD 0x27, PCF8574 0x20 | Share A4 SDA, A5 SCL and common ground. Use the appropriate supply for each board. |
+| Keypad | James's expander wiring, P0–P3 rows and P4–P7 columns. Fourth column unused. |
+| Passive buzzer | D7, using the team's tested circuit |
+| A4988 | STEP on D8. Direction and step mode set on the PCB. |
+| HM-10 TXD | D12 |
+| HM-10 RXD | D13 through 1 kΩ to RXD, with 2 kΩ from RXD to ground |
+| HM-10 VCC and GND | 5 V for the tested DSD TECH 3.6–6 V carrier, common ground. Module UART 9600. |
 
-Do not connect the Uno's 5 V transmit signal directly to HM-10 RXD.
-The bare HM-10 is a 3.3 V device; the base board's supply rating does not
-establish 5 V tolerance for its serial input.
-
-```text
-Uno D13 --- 1 kOhm ---+--- HM-10 RXD
-                     |
-                   2 kOhm
-                     |
-                    GND
-```
-
-### Test procedure
-
-1. Upload the sketch for Uno R3. If Arduino IDE requests a matching sketch
-   folder, use `AutoDrugDispencer/AutoDrugDispencer.ino`.
-2. Open Serial Monitor at **4800 baud**, with **No line ending**.
-3. Send `6`, or press `6` on the keypad, to enter the Bluetooth bridge.
-   Wait for the bridge instructions before sending another message.
-4. With the phone disconnected, send `AT`. The expected reply is `OK`.
-   Send `AT+VERS?` to check firmware, or `AT+NAME?` to check the module name.
-   Send each command separately and wait for its response.
-5. Connect using a BLE app such as LightBlue. With default HM-10 settings,
-   select service FFE0, characteristic FFE1, and enable notifications.
-   Write `hello` as text to FFE1; it should appear in Serial Monitor.
-   Send `hello phone` from Serial Monitor and check the app's notifications.
-6. Send `~` from Serial Monitor, or press `#` on the physical keypad, to
-   return to the component menu. USB `~` is reserved and is not forwarded.
-   A `#` sent through USB is ordinary data.
-
-The module UART uses `BLUETOOTH_BAUD` (9600 by default); the USB Serial
-Monitor uses 4800. Initializing SoftwareSerial does not change the
-module's saved baud rate. If `AT` gets no response, check TX/RX wiring,
-common ground, power, line endings, phone disconnection, and the module's
-configured baud rate. The sketch does not automatically send AT commands
-or change the module's persistent settings.
-
-This is a manual bridge for short messages, active only in menu option 6.
-It forwards bytes rather than interpreting dispensing commands. Exit back
-to the menu before running other component tests. Those tests can still
-block, so this is not yet an always-on Bluetooth interface. A receive-buffer
-overflow prints a diagnostic; SoftwareSerial cannot transmit and receive
-simultaneously, so send messages in one direction at a time.
-
-The PCF8574 is optional for this test: failure to detect it prints a message
-and disables PCF access instead of halting startup. When present, its button
-and output are serviced every 100 ms while idle or in Bluetooth mode.
-
-References:
-
-- [DSD TECH four-pin HM-10 board](https://www.deshide.com/product-details_HM-10-1.html)
-- [HM-10 datasheet](https://people.ece.cornell.edu/land/courses/ece4760/PIC32/uart/HM10/DSD%20TECH%20HM-10%20datasheet.pdf)
-- [Arduino SoftwareSerial](https://docs.arduino.cc/learn/built-in-libraries/software-serial/)
+The [Pololu #1208 motor](https://www.pololu.com/product/1208) drives the
+carousel directly, with 200 full steps per revolution. The disk has 29
+positions including the blank. In full-step mode the code distributes six
+and seven pulses across the moves. Verify full-step mode and the current
+limit for the 0.5 A/phase motor using the [A4988 carrier instructions](https://www.pololu.com/product/1182).
+Keep the motor connected while the driver is powered. D8 only controls STEP.
+The driver can keep the coils energized while stationary. Disconnect motor
+power after bench tests. After 28 pockets, power down and manually return
+the empty disk to the blank before the next run.

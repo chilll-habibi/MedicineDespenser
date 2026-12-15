@@ -1,127 +1,53 @@
-/* =====================================================================
-   EE-490 Project I - Component bring-up test, Arduino UNO R3
-   Tests one part at a time from a keypad menu
-
-   MISSING Pins: LEDs.
-   Kept: LCD, keypad, speaker, servo, stepper, Bluetooth.
-
-   PIN MAP (Uno)
-     LCD 16x2 I2C ....... A4 (SDA), A5 (SCL)   address LCD_ADDR
-     Keypad rows ........ A0, A1, A2, A3 (used as digital pins)
-     Keypad columns ..... D2, D3, D4, D5
-     Servo (lid) ........ D6   (power from separate 5 V supply)
-     Speaker/buzzer ..... D7
-     A4988 STEP ......... D8; fixed DIR and microstep mode on PCB
-     HM-10 TXD .......... D12 (Arduino RX)
-     HM-10 RXD .......... D13 (Arduino TX, through 5 V -> 3.3 V divider)
-     D0/D1 stay free for USB. HM-10 and Arduino grounds must be common.
-   All grounds (Arduino, servo supply, stepper supply) must be common.
-
-   LIBRARIES (Library Manager): Keypad (Stanly & Brevig), LiquidCrystal (Brabander),
-     Adafruit PCF8574; Servo, Wire, SoftwareSerial come with the IDE.
-
-   TESTING MENU:  1 LCD   2 Keypad   3 Speaker   4 Servo   5 Stepper
-                 6 Bluetooth (USB serial bridge; ~ or keypad # exits)
-   ===================================================================== */
-
+/*
+  EE-490 | Uno R3, 28-pocket carousel and one blank.
+  James's PCF8574 keypad (0x20), 16x2 LCD (0x27) and DS3231 (0x68)
+  share A4/SDA and A5/SCL. Passive buzzer D7. A4988 STEP D8.
+  HM-10 TXD -> D12, RXD <- D13 via divider. USB 4800, HM-10 9600.
+  Libraries: I2CKeyPad by Rob Tillaart, LiquidCrystal I2C by Frank de Brabander.
+  See readme.md for the bench procedure. No position or pill feedback.
+*/
 #include <Wire.h>
 #include <EEPROM.h>
 #include <stddef.h>
-#include <Servo.h>
-#include <Keypad.h>
+#include <I2CKeyPad.h>
 #include <LiquidCrystal_I2C.h>
-#include <Adafruit_PCF8574.h>
 #include <SoftwareSerial.h>
 
-// ------------------------------ configuration ------------------------
-#define LCD_ADDR          0x27     // try 0x3F if the screen stays blank
+const byte LCD_ADDR = 0x27;
+const byte KEYPAD_EXP_ADDR = 0x20;
+const byte PIN_SPEAKER = 7;
+const byte PIN_STEP = 8;
+const byte PIN_BT_RX = 12, PIN_BT_TX = 13;
+const unsigned long BLUETOOTH_BAUD = 9600;
+const unsigned long ENTRY_TIMEOUT_MS = 15000UL;
+// Prototype limit on how long a pending event can unlock a compartment.
+const unsigned long EVENT_TIMEOUT_MS = 15UL * 60UL * 1000UL;
+
+LiquidCrystal_I2C lcd(LCD_ADDR, 16, 2);
+I2CKeyPad keypad(KEYPAD_EXP_ADDR);
+SoftwareSerial bluetooth(PIN_BT_RX, PIN_BT_TX);
+bool lcdReady = false;
+const char keyMap[17] = "123 456 789 *0# "; // James's raw indices, fourth column unused
+
+bool pending = false;
+unsigned long dueAt = 0;
+int dueMinute = 0;
+char entered[4] = {};
+byte digits = 0;
+unsigned long lastDigitAt = 0;
+bool buzzing = false;
+bool keyTest = false;
+unsigned long keyTestAt = 0;
+bool requireRelease = true;
+int clockSecond = 0;
+void reply(const __FlashStringHelper *msg);
+void timedReply(const char *label, int minute);
+
 const byte MICROSTEPS = 1; // Match MS1/MS2/MS3 on the installed A4988.
 static_assert(MICROSTEPS == 1 || MICROSTEPS == 2 || MICROSTEPS == 4 ||
               MICROSTEPS == 8 || MICROSTEPS == 16, "Unsupported A4988 resolution");
 const byte POSITIONS = 29; // 28 pockets plus the blank at position zero
 int8_t diskPosition = -1;  // Needs physical alignment after reset.
-
-#define LID_CLOSED_ANGLE  0
-#define LID_OPEN_ANGLE    90
-#define BLUETOOTH_BAUD    9600    // must match the HM-10's stored UART baud rate
-
-// ------------------------------ pins ---------------------------------
-const uint8_t PIN_SERVO   = 6;
-const uint8_t PIN_SPEAKER = 7;
-const byte PIN_STEP = 8;
-const uint8_t PIN_BT_RX = 12;     // connected to HM-10 TXD
-const uint8_t PIN_BT_TX = 13;     // connected to HM-10 RXD through divider
-
-// ------------------------------ hardware objects ---------------------
-LiquidCrystal_I2C lcd(LCD_ADDR, 16, 2);
-Servo lid;
-SoftwareSerial bluetooth(PIN_BT_RX, PIN_BT_TX);
-
-const byte ROWS = 4, COLS = 4;
-char keyMap[ROWS][COLS] = {
-  {'1', '2', '3', 'A'},
-  {'4', '5', '6', 'B'},
-  {'7', '8', '9', 'C'},
-  {'*', '0', '#', 'D'}
-};
-byte rowPins[ROWS] = {A0, A1, A2, A3};
-byte colPins[COLS] = {2, 3, 4, 5};
-Keypad keypad = Keypad(makeKeymap(keyMap), rowPins, colPins, ROWS, COLS);
-
-Adafruit_PCF8574 pcf8574;
-bool pcfReady = false;
-bool bluetoothTestActive = false;
-// ====================================================================
-//                            helpers
-// ====================================================================
-void show(const __FlashStringHelper* l1, const __FlashStringHelper* l2) {
-  lcd.clear();
-  lcd.setCursor(0, 0); lcd.print(l1);
-  lcd.setCursor(0, 1); lcd.print(l2);  
-}
-
-void lcdText(uint8_t row, const char* s) {
-  char b[17];
-  snprintf(b, sizeof(b), "%-16s", s);
-  lcd.setCursor(0, row);
-  lcd.print(b);
-}
-
-void printMenu() {
-  Serial.println(F("\n1 LCD | 2 Keypad | 3 Speaker | 4 Servo | 5 Stepper | 6 Bluetooth | A confirm blank | P park after 28"));
-}
-
-// Poll once so other work can continue while the menu is idle.
-char readMenuKey() {
-  char k = keypad.getKey();
-  if (k) return k;
-  if (Serial.available()) {
-    char c = Serial.read();
-    if (c != '\n' && c != '\r') return c;
-  }
-  return 0;
-}
-
-void servicePCF() {
-  static uint32_t lastPoll = 0;
-  if (!pcfReady || millis() - lastPoll < 100UL) return;
-  lastPoll = millis();
-  bool buttonState = pcf8574.digitalRead(0);
-  pcf8574.digitalWrite(7, !buttonState);
-}
-
-uint8_t countBits(uint16_t v) {
-  uint8_t c = 0;
-  while (v) { c += v & 1; v >>= 1; }
-  return c;
-}
-
-int keyIndex(char k) {
-  for (uint8_t r = 0; r < ROWS; r++)
-    for (uint8_t c = 0; c < COLS; c++)
-      if (keyMap[r][c] == k) return r * COLS + c;
-  return -1;
-}
 
 // Rounded absolute targets distribute fractional steps around the disk.
 int targetPulse(byte position) {
@@ -137,13 +63,6 @@ void moveOnePitch() {
     delayMicroseconds(10000 / MICROSTEPS);
   }
   ++diskPosition;
-}
-
-bool advanceOneCompartment() {
-  if (diskPosition < 0) { reply(F("ALIGN BLANK")); return false; }
-  if (diskPosition >= POSITIONS - 1) { reply(F("REFILL REQUIRED")); return false; }
-  moveOnePitch();
-  return true;
 }
 
 // Each EEPROM slot is committed last, so a reset during an update preserves
@@ -257,6 +176,9 @@ bool readClock(uint32_t &stamp, int &minute) {
     if (h < 1 || h > 12) return false;
     h = h % 12 + ((t[2] & 0x20) ? 12 : 0);
   }
+  int seconds = decimalBCD(t[0]);
+  if (seconds < 0 || seconds > 59) return false;
+  clockSecond = seconds;
   int m = decimalBCD(t[1]);
   long day = dayNumber(decimalBCD(t[6]), decimalBCD(t[5]), decimalBCD(t[4]));
   if (day < 0 || h < 0 || h > 23 || m < 0 || m > 59) return false;
@@ -305,7 +227,7 @@ bool parseDaily(const char *s, ScheduleRecord &next) {
   while (next.count < MAX_EVENTS && strlen(s) >= 5 && s[2] == ':') {
     int h = pairValue(s), m = pairValue(s+3);
     if (h < 0 || h > 23 || m < 0 || m > 59) return false;
-    int minute = h*60 + m;
+    uint16_t minute = h*60 + m;
     for (byte i = 0; i < next.count; ++i)
       if (next.minutes[i] == minute) return false;
     next.minutes[next.count++] = minute;
@@ -316,10 +238,98 @@ bool parseDaily(const char *s, ScheduleRecord &next) {
   return false;
 }
 
+// Keep both v1 schedule records intact when upgrading an existing Uno.
+// A PIN is exactly four ASCII digits, including leading zeros. Never log it.
+// This is a prototype keypad check. EEPROM and BLE are not secure storage.
+const int PIN_BASE = 64;
+static_assert(2 * (sizeof(ScheduleRecord) + 1) <= PIN_BASE, "EEPROM overlap");
+const byte PIN_VALID = 0xB4;
+char storedPin[4] = {};
+bool pinSet = false;
+
+bool loadPin() {
+  if (EEPROM.read(PIN_BASE) != PIN_VALID) return false;
+  for (byte i = 0; i < 4; ++i) {
+    byte c = EEPROM.read(PIN_BASE + 1 + i);
+    if (c < '0' || c > '9' || EEPROM.read(PIN_BASE + 5 + i) != byte(~c))
+      return false;
+    storedPin[i] = c;
+  }
+  return true;
+}
+
+void resetEntry() {
+  memset(entered, 0, sizeof(entered));
+  digits = 0;
+  requireRelease = true;
+}
+
+void setPin(const char *s) {
+  if (strlen(s) != 4 || pairValue(s) < 0 || pairValue(s+2) < 0) {
+    reply(F("PIN NEEDS 4 DIGITS"));
+    return;
+  }
+  resetEntry();
+  keyTest = false;
+  if (!pinSet || memcmp(storedPin, s, 4)) {
+    // A torn write leaves the keypad locked until a verified PIN is set.
+    pinSet = false;
+    EEPROM.update(PIN_BASE, 0);
+    for (byte i = 0; i < 4; ++i) {
+      EEPROM.update(PIN_BASE + 1 + i, s[i]);
+      EEPROM.update(PIN_BASE + 5 + i, byte(~s[i]));
+    }
+    EEPROM.update(PIN_BASE, PIN_VALID);
+    pinSet = loadPin() && memcmp(storedPin, s, 4) == 0;
+  }
+  if (pinSet) reply(F("PIN SAVED"));
+  else reply(F("PIN SAVE FAILED"));
+}
+
+void setBuzz(bool on) {
+  if (buzzing == on) return;
+  buzzing = on;
+  if (on) tone(PIN_SPEAKER, 1500);
+  else noTone(PIN_SPEAKER);
+}
+
+void endEvent() {
+  pending = false;
+  setBuzz(false);
+  resetEntry();
+}
+
+void missEvent() {
+  endEvent();
+  // A missed pocket needs a physical check before later pockets can be used.
+  diskPosition = -1;
+  reply(F("MISSED CHECK DISK"));
+}
+
+void serviceAlarm() {
+  if (!pending) return;
+  unsigned long age = millis() - dueAt;
+  if (age >= EVENT_TIMEOUT_MS) { missEvent(); return; }
+  if (digits && millis() - lastDigitAt >= ENTRY_TIMEOUT_MS) resetEntry();
+  setBuzz(age % 2000UL < 250UL);
+}
+
 void handleCommand() {
   uint32_t stamp;
   int minute;
+  if (!strncmp(command, "PIN ", 4)) { setPin(command + 4); return; }
+  if (!strcmp(command, "STATUS")) {
+    if (pending) timedReply("EVENT DUE", dueMinute);
+    else reply(F("IDLE"));
+    if (!pinSet) reply(F("SET PIN"));
+    else reply(F("PIN SET"));
+    if (diskPosition < 0) reply(F("ALIGN BLANK"));
+    else if (diskPosition >= POSITIONS-1) reply(F("REFILL REQUIRED"));
+    else reply(F("DISK READY"));
+    return;
+  }
   if (!strncmp(command, "CLOCK ", 6)) {
+    if (pending) { reply(F("EVENT ACTIVE")); return; }
     if (setClock(command+6)) reply(F("CLOCK SET"));
     else reply(F("CHECK CLOCK/FORMAT"));
     return;
@@ -339,7 +349,11 @@ void handleCommand() {
     if (!readClock(stamp, minute)) { reply(F("CHECK RTC")); return; }
   }
   if (!saveSchedule(next)) { reply(F("SAVE FAILED")); return; }
-  if (!next.count) reply(F("CLEARED"));
+  keyTest = false;
+  if (!next.count) {
+    if (pending) missEvent();
+    reply(F("CLEARED"));
+  }
   for (byte i = 0; i < next.count; ++i) timedReply("SAVED", next.minutes[i]);
 }
 
@@ -349,198 +363,183 @@ void serviceCommands() {
   while (bluetooth.available()) {
     char c = bluetooth.read();
     lastByteAt = millis();
-    if (c == ';' || c == '\n') {
+    if (c == ';' || c == '\n' || c == '\r') {
       if (discardCommand) reply(F("RESEND COMMAND"));
       else if (commandLength) {
         command[commandLength] = 0;
         handleCommand();
+        memset(command, 0, sizeof(command));
       }
       commandLength = 0;
       discardCommand = false;
-    } else if (c != '\r') {
+    } else {
       if (commandLength >= sizeof(command)-1 || c < ' ' || c > '~') discardCommand = true;
       else if (!discardCommand) command[commandLength++] = c;
     }
   }
 }
 
+// The display stays on the clock during alerts and PIN entry.
+void displayClock(int minute) {
+  static int previousMinute = -2;
+  static int previousSecond = -1;
+  if (!lcdReady || (minute == previousMinute &&
+                    (minute < 0 || clockSecond == previousSecond))) return;
+  previousMinute = minute;
+  previousSecond = clockSecond;
+  lcd.setCursor(4, 0);
+  if (minute < 0) { lcd.print(F("--:--:--")); return; }
+  char timeText[9];
+  snprintf(timeText, sizeof(timeText), "%02d:%02d:%02d",
+           minute / 60, minute % 60, clockSecond);
+  lcd.print(timeText);
+}
+
 void serviceSchedule() {
   static unsigned long lastPoll = 0;
-  if (!schedule.count || millis() - lastPoll < 250UL) return;
+  if (millis() - lastPoll < 250UL) return;
   lastPoll = millis();
   uint32_t stamp;
   int minute;
-  if (!readClock(stamp, minute) || stamp <= schedule.lastClaim) return;
+  if (!readClock(stamp, minute)) {
+    displayClock(-1);
+    if (pending) { missEvent(); reply(F("CHECK RTC")); }
+    return;
+  }
+  displayClock(minute);
+  if (stamp <= schedule.lastClaim) return;
   for (byte i = 0; i < schedule.count; ++i) {
-    if (schedule.minutes[i] != minute) continue;
+    if (schedule.minutes[i] != uint16_t(minute)) continue;
+    // Persist before sounding the alarm. A reset cannot replay this minute.
     ScheduleRecord next = schedule;
     next.lastClaim = stamp;
-    if (!saveSchedule(next)) { reply(F("SAVE FAILED")); return; }
-    timedReply("EVENT DUE", minute);
-    if (advanceOneCompartment()) {
-      timedReply("CYCLE DONE", minute);
+    if (!saveSchedule(next)) {
+      if (pending) missEvent();
+      diskPosition = -1;
+      reply(F("SAVE FAILED"));
+      return;
     }
+    timedReply("EVENT DUE", minute);
+    if (pending) { missEvent(); return; } // never queue up multiple pockets
+    if (diskPosition < 0) { reply(F("ALIGN BLANK")); return; }
+    if (diskPosition >= POSITIONS - 1) { reply(F("REFILL REQUIRED")); return; }
+    keyTest = false;
+    resetEntry();
+    pending = true;
+    dueAt = millis();
+    dueMinute = minute;
+    setBuzz(true);
+    if (!pinSet) reply(F("SET PIN"));
     return;
   }
 }
 
-
-// ====================================================================
-//                              TESTS
-// ====================================================================
-// 1) LCD: full-width pattern + backlight blink
-void testLCD() {
-  lcd.clear();
-  lcd.setCursor(0, 0); lcd.print(F("0123456789ABCDEF"));
-  lcd.setCursor(0, 1); lcd.print(F("LCD OK  16x2    "));
-  for (uint8_t i = 0; i < 3; i++) {
-    lcd.noBacklight(); delay(250);
-    lcd.backlight();   delay(250);
+// Accept one stable press, then wait for a stable release. A key held at
+// the start of an event or across a PIN change cannot supply a digit.
+char readKeypad() {
+  static unsigned long lastScan = 0, changedAt = 0;
+  static byte raw = I2C_KEYPAD_FAIL;
+  unsigned long now = millis();
+  if (now - lastScan < 10UL) return 0;
+  lastScan = now;
+  byte idx = keypad.getKey();
+  if (idx == I2C_KEYPAD_THRESHOLD) return 0;
+  if (idx > I2C_KEYPAD_NOKEY) {
+    raw = I2C_KEYPAD_FAIL;
+    resetEntry();
+    return 0;
   }
-  Serial.println(F("LCD: all 32 characters should be visible"));
-  delay(1500);
+  if (idx != raw) { raw = idx; changedAt = now; return 0; }
+  if (now - changedAt < 30UL) return 0;
+  if (idx == I2C_KEYPAD_NOKEY) { requireRelease = false; return 0; }
+  if (requireRelease) return 0;
+  requireRelease = true;
+  return keyMap[idx];
 }
 
-// 2) Keypad: press all 16 keys; ends when all seen or after 10 s idle
-void testKeypad() {
-  uint16_t seen = 0;
-  show(F("Press all 16"), F("keys..."));
-  uint32_t last = millis();
-  while (seen != 0xFFFF && millis() - last<10000UL){
-    serviceSchedule();
-    serviceCommands();
-    char k = keypad.getKey();
-    if (!k) continue;
-    last = millis();
-    int idx = keyIndex(k);
-    if (idx >= 0) seen |= (1U << idx);
-    Serial.print(F("Key: "));
+void onKey(char k) {
+  if (keyTest && !schedule.count && !pending) {
+    Serial.print(F("Key test: "));
     Serial.println(k);
-    char b[17];
-    snprintf(b, sizeof(b), "Key %c seen %d/16", k, countBits(seen));
-    lcdText(1, b);
+    return;
   }
-  if (seen == 0xFFFF) {
-    show(F("ALL 16 KEYS OK"), F(""));
-    Serial.println(F("Keypad: all 16 keys OK"));
-  } else {
-    show(F("KEYPAD TIMEOUT"), F("see Serrial Mon."));
-    Serial.print(F("Keypad: never saw:"));
-    for (uint8_t i = 0; i < 16; i++)
-      if (!((seen >> i) & 1)) {
-        Serial.print(' ');
-        Serial.print(keyMap[i / 4][i % 4]);
-      }
-    Serial.println();
+  if (!pending || !pinSet) return;
+  if (k < '0' || k > '9') { resetEntry(); return; }
+  entered[digits++] = k;
+  lastDigitAt = millis();
+  if (digits < 4) return;
+  bool match = !memcmp(storedPin, entered, sizeof(entered));
+  resetEntry();
+  if (!match) { reply(F("WRONG PIN")); return; }
+
+  // Final interlock at the only call site that issues STEP pulses.
+  uint32_t stamp;
+  int minute;
+  if (!readClock(stamp, minute) || stamp < schedule.lastClaim ||
+      stamp - schedule.lastClaim >= EVENT_TIMEOUT_MS / 60000UL ||
+      millis() - dueAt >= EVENT_TIMEOUT_MS ||
+      diskPosition < 0 || diskPosition >= POSITIONS-1) {
+    missEvent();
+    return;
   }
-  delay(2000);
+  endEvent();
+  moveOnePitch();
+  timedReply("CYCLE DONE", dueMinute);
+  if (diskPosition == POSITIONS-1) reply(F("REFILL REQUIRED"));
 }
 
-// 3) Speaker: the two category tones used by the dispenser
-void testSpeaker() {
-}
-
-// 4) Servo (lid): slow sweep closed -> open -> closed
-void testServo() {
-}
-
-// 5) Exercise the same one-compartment movement used by the scheduler.
-void testStepper() {
-  if (advanceOneCompartment()) {
-    Serial.print(F("Check alignment at pocket "));
-    Serial.println(diskPosition);
+// USB has no motion commands. The keypad never feeds the component menu.
+void serviceUSB() {
+  if (keyTest && millis() - keyTestAt >= 15000UL) {
+    keyTest = false;
+    Serial.println(F("Key test ended"));
+  }
+  if (!Serial.available()) return;
+  char c = Serial.read();
+  if (pending) return;
+  if (c == 'A' && (diskPosition < 0 || diskPosition == POSITIONS-1)) {
+    diskPosition = 0;
+    Serial.println(F("Blank registered. Next pocket is 1."));
+  } else if (c == '2' && !schedule.count) {
+    keyTest = true;
+    keyTestAt = millis();
+    Serial.println(F("15s key test. Use test digits only."));
+  } else if (c == '3') {
+    tone(PIN_SPEAKER, 1500, 200);
+  } else if (c == '5' || c == 'P') {
+    Serial.println(F("Manual movement disabled."));
   }
 }
 
-// 6) Manual AT commands when disconnected; short text messages when connected.
-// No AT commands or persistent configuration changes are sent automatically.
-void testBluetooth() {
-  commandLength = 0;
-  discardCommand = false;
-  bluetooth.listen();
-  bluetoothTestActive = true;
-  Serial.print(F("\nHM-10 bridge active: module UART at "));
-  Serial.println(BLUETOOTH_BAUD);
-  Serial.println(F("Serial Monitor: 4800 baud, No line ending."));
-  Serial.println(F("Disconnect phone, then send AT; expect OK."));
-  Serial.println(F("Connect a BLE app to exchange short text messages."));
-  Serial.println(F("Exit: send ~ over USB or press # on the keypad."));
-}
-
-void serviceBluetooth() {
-  // A keypad escape still works when the module is absent or silent.
-  if (keypad.getKey() == '#') {
-    bluetoothTestActive = false;
-  }
-  if (bluetoothTestActive && Serial.available()) {
-    char c = Serial.read();
-    if (c == '~') bluetoothTestActive = false;
-    else bluetooth.write(c);
-  }
-  while (bluetooth.available()) {
-    Serial.write(bluetooth.read());
-  }
-  if (bluetooth.overflow()) {
-    Serial.println(F("\nBluetooth receive overflow: resend a shorter message."));
-  }
-  if (!bluetoothTestActive) printMenu();
-}
-
-// ====================================================================
-//                           setup / loop
-// ====================================================================
 void setup() {
+  digitalWrite(PIN_STEP, LOW);
+  pinMode(PIN_STEP, OUTPUT);
+  pinMode(PIN_SPEAKER, OUTPUT);
+  digitalWrite(PIN_SPEAKER, LOW);
   Serial.begin(4800);
   bluetooth.begin(BLUETOOTH_BAUD);
   Wire.begin();
+  Wire.setWireTimeout(25000UL, true);
   loadSchedule();
-  digitalWrite(PIN_STEP, LOW);
-  pinMode(PIN_STEP, OUTPUT);
-
-  pinMode(PIN_SPEAKER, OUTPUT);
-
-  while (!Serial) {delay(10);}
-  Serial.println("PCF Initialization");
-  pcfReady = pcf8574.begin(0x20, &Wire);
-  if (pcfReady) {
-    Serial.println(F("PCF Initialization successful"));
-    pcf8574.pinMode(0, INPUT_PULLUP);
-    pcf8574.pinMode(7, OUTPUT);
-  } else {
-    Serial.println(F("PCF not found; PCF test disabled. Bluetooth remains available."));
-  }
-  printMenu();
+  pinSet = loadPin();
+  Wire.beginTransmission(LCD_ADDR);
+  lcdReady = Wire.endTransmission() == 0;
+  if (lcdReady) {
+    lcd.init();
+    lcd.backlight();
+    Serial.println(F("LCD OK 0x27"));
+  } else Serial.println(F("CHECK LCD 0x27"));
+  if (keypad.begin()) Serial.println(F("KEYPAD OK 0x20"));
+  else Serial.println(F("CHECK KEYPAD 0x20"));
+  Serial.println(F("A confirm blank | 2 key test (no schedule) | 3 buzzer"));
+  Serial.println(F("LightBlue commands active. Align blank after every reset."));
 }
 
 void loop() {
-  servicePCF();
-  serviceSchedule();
-  if (bluetoothTestActive) {
-    serviceBluetooth();
-    return;
-  }
-
   serviceCommands();
-  char k = readMenuKey();
-  switch (k) {
-    case 'A':
-      diskPosition = 0;
-      Serial.println(F("Blank registered. Next advance goes to pocket 1."));
-      break;
-    case 'P':
-      if (diskPosition == POSITIONS - 1) {
-        moveOnePitch();
-        diskPosition = -1;
-        Serial.println(F("At blank. Refill, verify alignment, then confirm A."));
-      }
-      break;
-    case '1': testLCD();     break;
-    case '2': testKeypad();  break;
-    case '3': testSpeaker(); break;
-    case '4': testServo();   break;
-    case '5': testStepper(); break;
-    case '6': testBluetooth(); return;
-    default:  break;
-  }
-  if (k >= '1' && k <= '5') printMenu();
+  serviceUSB();
+  serviceSchedule();
+  serviceAlarm();
+  char key = readKeypad();
+  if (key) onKey(key);
 }
